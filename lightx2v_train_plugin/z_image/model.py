@@ -1,21 +1,24 @@
 """Z-Image adapter with native image-list inputs and flow-matching loss."""
 
 import math
+import os
 
 import torch
 from diffusers import AutoencoderKL, ZImagePipeline, ZImageTransformer2DModel
 from diffusers.image_processor import VaeImageProcessor
 from lightx2v_train.model_capabilities import FlowMatchingSFTCapability
 from lightx2v_train.model_zoo.base import BaseModel
-from lightx2v_train.model_zoo.capability_adapters.common import (
-    GenericFlowMatchingCapability,
-)
+from lightx2v_train.model_zoo.capability_adapters.common import GenericFlowMatchingCapability
 from lightx2v_train.runtime.attention import prepare_diffusers_attention
 from lightx2v_train.runtime.backend import get_backend
 from lightx2v_train.runtime.distributed import get_sequence_parallel_world_size
 from lightx2v_train.runtime.fsdp import fsdp2_enabled
 from lightx2v_train.utils.registry import MODEL_REGISTER
 from lightx2v_train.utils.utils import is_cache_build, is_train_cache_dataset
+from loguru import logger
+
+from .blocks import transformer_blocks
+from .training_fusions import apply_training_fusions
 
 
 @MODEL_REGISTER("z_image")
@@ -85,27 +88,69 @@ class ZImageModel(BaseModel):
         self.vae_scale_factor = source.vae_scale_factor
 
     def load_transformer(self, model_path):
-        device = get_backend().host_device if fsdp2_enabled(self.config) else self.device
-        transformer = ZImageTransformer2DModel.from_pretrained(
-            model_path,
-            subfolder="transformer",
-            torch_dtype=self.transformer_param_dtype,
-        ).to(device)
-        return prepare_diffusers_attention(transformer, self.config)
+        fsdp_config = self.config.get("distributed", {}).get("fsdp2", {})
+        if fsdp_config.get("sharded_load", False):
+            transformer_config = ZImageTransformer2DModel.load_config(model_path, subfolder="transformer")
+            with torch.device("meta"):
+                transformer = ZImageTransformer2DModel.from_config(transformer_config)
+        else:
+            device = get_backend().host_device if fsdp2_enabled(self.config) else self.device
+            transformer = ZImageTransformer2DModel.from_pretrained(
+                model_path,
+                subfolder="transformer",
+                torch_dtype=self.transformer_param_dtype,
+            ).to(device)
+
+        transformer = prepare_diffusers_attention(transformer, self.config)
+        if get_backend().name == "cambricon_mlu":
+            from .ops.fusion.mlu import prepare_rope_embedder
+
+            prepare_rope_embedder(transformer)
+        apply_training_fusions(transformer, self.config)
+        return transformer
+
+    def load_deferred_transformer_weights(self):
+        if self.config.get("distributed", {}).get("fsdp2", {}).get("sharded_load", False):
+            model_path = self.config["model"]["pretrained_model_name_or_path"]
+            self.load_sharded_transformer_weights(os.path.join(model_path, "transformer"))
 
     def denoiser_module(self):
         return self.transformer
 
+    def _transformer_blocks(self):
+        return transformer_blocks(self.transformer)
+
     def fsdp2_shard_plan(self, fsdp_config):
+        if hasattr(BaseModel, "_transformer_blocks"):
+            return super().fsdp2_shard_plan(fsdp_config)
+        # Older training hosts require the plugin to provide the sharding plan.
         reshard = fsdp_config["reshard_after_forward"]
-        blocks = (
-            self.transformer.noise_refiner,
-            self.transformer.context_refiner,
-            self.transformer.layers,
-        )
-        plan = [{"modules": modules, "reshard_after_forward": reshard["block_reshard"]} for modules in blocks]
+        plan = [{"module": block, "reshard_after_forward": reshard["block_reshard"]} for block in self._transformer_blocks()]
         plan.append({"module": self.transformer, "reshard_after_forward": reshard["root_reshard"]})
         return plan
+
+    def enable_gradient_checkpointing(self):
+        option = "gradient_checkpointing_blocks"
+        indices = self.config.get("training", {}).get(option)
+        if indices is None:
+            return super().enable_gradient_checkpointing()
+        from lightx2v_train.runtime.config import validate_block_indices
+        from torch.utils.checkpoint import checkpoint
+
+        blocks = self._transformer_blocks()
+        selected = validate_block_indices(indices, len(blocks), option)
+        selected_blocks = {blocks[index] for index in selected}
+
+        def checkpoint_selected(block, *args, **kwargs):
+            if block in selected_blocks:
+                return checkpoint(block, *args, use_reentrant=False, **kwargs)
+            return block(*args, **kwargs)
+
+        if selected:
+            self.transformer.enable_gradient_checkpointing(gradient_checkpointing_func=checkpoint_selected)
+        else:
+            self.transformer.disable_gradient_checkpointing()
+        logger.info("[train] gradient_checkpointing blocks={} count={}", sorted(selected), len(selected))
 
     def add_lora(self, rank, alpha, target_modules):
         super().add_lora(

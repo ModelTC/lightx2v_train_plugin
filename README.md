@@ -90,6 +90,8 @@ TRAIN_PYTHON=/app/miniconda/bin/python NPROC_PER_NODE=8 \
 
 ## Z-Image 图像 SFT / LoRA
 
+Z-Image 的模型、处理器和设备绑定分别在 `lightx2v_train_plugin/z_image/model.py`、`data_process.py` 和 `ops/fusion/`。在支持双后端融合的训练主仓中，MLU590 通过 `runtime.ops.fusion.mlu: [rms_norm]` 启用 RMSNorm，MetaX 通过 `runtime.ops.fusion.metax: [qk_rope]` 启用 Q/K RoPE。底层算子由训练主仓提供。此前使用 `z_image_fused_qk_rope: true` 的 MetaX 配置也可继续使用。
+
 通过 `plugins: [lightx2v_train_plugin.z_image]` 注册 `model.name: z_image` 和图像处理器，复用主项目的 flow matching trainer、梯度检查点、FSDP2、LoRA 导出及断点恢复。默认权重是 `/data/models/Z-Image`，使用包含 `ZImagePipeline` / `ZImageTransformer2DModel` 的 Diffusers。训练前离线计算 VAE latent 和文本条件，训练阶段只加载、更新生成用的 DiT，VAE 和 text encoder 不参与优化。
 
 实现遵循官方接口：Qwen3 chat template、倒数第二层文本特征和去 padding；latent 编码为 `(z - shift_factor) * scaling_factor`，解码为 `z / scaling_factor + shift_factor`；DiT 输入 `t = 1 - sigma`，将其输出取负后与通用目标 `noise - latent` 比较。图像按面积缩放并中心裁剪，宽高对齐 16，保留横竖方向。缓存使用 VAE 分布的 mode，在线训练使用 sample；噪声、latent 状态和 loss 使用 FP32，DiT 前向使用 BF16。
