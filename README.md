@@ -72,6 +72,43 @@ CONFIG="$PWD/configs/wan22/t2v_a14b_low_lora.yaml" \
 
 训练配置使用 BF16 DiT/LoRA 和梯度检查点，模型前向期间把 autograd 保存的 tensor 卸载到 CPU。其保存范围与 DiffSynth 逐 block checkpoint offload 略有不同，通过梯度测试检查正确性。文本 dropout 和训练中生成关闭。`resume.auto_resume` 默认关闭；显式启用后只能恢复同一专家的训练目录。本次基线只提供 LoRA 配置，全量训练需要另行确定优化参数和资源。
 
+### MLU590 的 8 卡性能基线
+
+`configs/wan22/mlu590_lora.yaml` 和 `configs/wan22/mlu590_full.yaml` 使用 `pe_wide5_544p_clean` 的离线 VAE latent 和 T5 条件缓存，训练尺寸为 544×960、81 帧。训练只加载指定专家的 DiT。各配置使用 8 卡 FSDP2、逐层分片加载、BF16 前向和 FP32 梯度归约。40 个 block 都做梯度重算，CPU activation offload 与常驻 block 均关闭。
+
+LoRA 沿用 rank/alpha 32/32、`q,k,v,o,ffn.0,ffn.2` 目标层和 AdamW 学习率 `1e-4`。全参数使用 FP32 参数和 AdamW 学习率 `1e-5`。两种模式都 warmup 5 步，总共跑 30 个 optimizer step，每步记录训练指标。性能取第 6–30 步的平均耗时。基线不启用额外融合、训练中推理或定期保存。
+
+```bash
+WAN22_EXPERT=high WAN22_TRAIN_TYPE=lora bash scripts/train_wan22_mlu590.sh
+WAN22_EXPERT=low WAN22_TRAIN_TYPE=full bash scripts/train_wan22_mlu590.sh
+```
+
+`WAN22_EXPERT` 支持 `high`、`low`，`WAN22_TRAIN_TYPE` 支持 `lora`、`full`。通过 `WAN22_CACHE_MANIFEST`、`WAN22_MODEL_ROOT`、`WAN22_OUTPUT_ROOT` 或 `TRAIN_PYTHON` 覆盖本机默认路径，也可用 `CONFIG` 指定完整的实验 YAML。默认输出目录按专家和训练方式分开。
+
+#### MLU590 优化配置
+
+优化配置要求 LightX2V 的 `metax_train` 分支包含提交 `0d3de40`，该提交提供 MLU Q/K RoPE 和保留自注意力结果的重算选项。设置 `LIGHTX2V_TRAIN_ROOT` 指向对应的 LightX2V 源码目录。
+
+将 `WAN22_PROFILE` 设为 `optimized` 即可使用相同的 DiT 缓存运行已选配置。LoRA 保留 40 层的自注意力结果，全参保留前 10 层。两个配置都启用 MLU 3D Q/K RoPE，保持 FSDP2 逐层重分片。
+
+```bash
+WAN22_EXPERT=high WAN22_TRAIN_TYPE=lora WAN22_PROFILE=optimized bash scripts/train_wan22_mlu590.sh
+WAN22_EXPERT=low WAN22_TRAIN_TYPE=full WAN22_PROFILE=optimized bash scripts/train_wan22_mlu590.sh
+```
+
+#### MLU590 优化开关
+
+在基线 YAML 的现有节点下设置以下键。融合由当前平台分支解析。MLU590 对照选用 `rotary_qk`，基线使用空列表。
+
+| 键 | 含义 |
+| --- | --- |
+| `training.gradient_checkpointing_blocks` | 指定做重算的 block，支持索引列表或半开区间 `{start: 0, end: 38}`。省略时选择全部 40 个 block。 |
+| `training.gradient_checkpointing_save_attention_blocks` | 指定一部分已开启重算的 block，保留这些块的视频自注意力结果，继续重算其余算子。 |
+| `distributed.fsdp2.reshard_after_forward.keep_unsharded_blocks` | 指定前向聚合后保留参数供反向使用的 block。 |
+| `runtime.ops.fusion.mlu` | 单独配置 MLU590 的可选融合，例如 `[rotary_qk]`。 |
+
+8 卡结果及每组实际生效的 YAML 归档在 `/data/wushuo_mlu/exps/exps_1203`。
+
 ### 双专家推理
 
 ```bash
