@@ -80,13 +80,18 @@ class HunyuanVideo15T2VModel(BaseModel):
                 raise ValueError("HunyuanVideo 1.5 SFT requires a non-distilled T2V transformer.")
             if self.transformer.config.in_channels != 65 or self.transformer.config.out_channels != 32:
                 raise ValueError("HunyuanVideo 1.5 requires 65 transformer input channels and 32 output channels.")
+            backend = get_backend()
+            ops = self.config.get("runtime", {}).get("ops", {}) if backend.name == "metax_cuda" else {}
             for block in self.transformer.transformer_blocks:
                 previous = block.attn.get_processor()
-                processor = HunyuanVideo15CompactAttnProcessor2_0()
+                processor = HunyuanVideo15CompactAttnProcessor2_0(
+                    fuse_qk_rope=ops.get("fused_video_qk_rope", False),
+                    pack_text_attention=ops.get("hunyuan_video15_pack_text_attention", False),
+                )
                 processor._attention_backend = previous._attention_backend
                 processor._parallel_config = previous._parallel_config
                 block.attn.set_processor(processor)
-            device = get_backend().host_device if fsdp2_enabled(self.config) else self.device
+            device = backend.host_device if fsdp2_enabled(self.config) else self.device
             self.transformer.to(device)
             prepare_diffusers_attention(self.transformer, self.config)
 
@@ -106,12 +111,22 @@ class HunyuanVideo15T2VModel(BaseModel):
     def denoiser_module(self):
         return self.transformer
 
+    def _transformer_blocks(self):
+        return self.denoiser_module().transformer_blocks
+
     def fsdp2_shard_plan(self, fsdp_config):
         reshard = fsdp_config["reshard_after_forward"]
+        if reshard.get("keep_unsharded_blocks"):
+            return super().fsdp2_shard_plan(fsdp_config)
         return [
-            {"modules": self.transformer.transformer_blocks, "reshard_after_forward": reshard["block_reshard"]},
-            {"module": self.transformer, "reshard_after_forward": reshard["root_reshard"]},
+            {"modules": self._transformer_blocks(), "reshard_after_forward": reshard["block_reshard"]},
+            {"module": self.denoiser_module(), "reshard_after_forward": reshard["root_reshard"]},
         ]
+
+    def enable_gradient_checkpointing(self):
+        if self.config.get("training", {}).get("gradient_checkpointing_blocks") is None:
+            return super().enable_gradient_checkpointing()
+        self._enable_selective_gradient_checkpointing()
 
     def add_lora(self, rank, alpha, target_modules):
         super().add_lora(rank, alpha, target_modules or ["to_q", "to_k", "to_v", "to_out.0", "add_q_proj", "add_k_proj", "add_v_proj", "to_add_out"])

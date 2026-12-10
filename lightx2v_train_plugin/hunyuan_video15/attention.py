@@ -30,6 +30,11 @@ from diffusers.models.transformers.transformer_hunyuan_video15 import HunyuanVid
 
 
 class HunyuanVideo15CompactAttnProcessor2_0(HunyuanVideo15AttnProcessor2_0):
+    def __init__(self, *, fuse_qk_rope=False, pack_text_attention=False):
+        super().__init__()
+        self.fuse_qk_rope = fuse_qk_rope
+        self.pack_text_attention = pack_text_attention
+
     def __call__(
         self,
         attn: Attention,
@@ -48,11 +53,19 @@ class HunyuanVideo15CompactAttnProcessor2_0(HunyuanVideo15AttnProcessor2_0):
 
         query = attn.norm_q(query)
         key = attn.norm_k(key)
+        image_tokens = query.size(1)
 
         if image_rotary_emb is not None:
-            query = apply_rotary_emb(query, image_rotary_emb, sequence_dim=1)
-            key = apply_rotary_emb(key, image_rotary_emb, sequence_dim=1)
+            rotated = None
+            if self.fuse_qk_rope and attn.training and query.is_cuda:
+                from .rotary import hunyuan_video_qk_rope
 
+                rotated = hunyuan_video_qk_rope(query, key, image_rotary_emb)
+            if rotated is None:
+                rotated = apply_rotary_emb(query, image_rotary_emb, sequence_dim=1), apply_rotary_emb(key, image_rotary_emb, sequence_dim=1)
+            query, key = rotated
+
+        text_indices = None
         if encoder_hidden_states is not None:
             encoder_query = attn.add_q_proj(encoder_hidden_states)
             encoder_key = attn.add_k_proj(encoder_hidden_states)
@@ -67,32 +80,56 @@ class HunyuanVideo15CompactAttnProcessor2_0(HunyuanVideo15AttnProcessor2_0):
             if attn.norm_added_k is not None:
                 encoder_key = attn.norm_added_k(encoder_key)
 
+            if (
+                self.pack_text_attention
+                and attn.training
+                and query.is_cuda
+                and query.shape[0] == 1
+                and attention_mask is not None
+                and attention_mask.shape == encoder_hidden_states.shape[:2]
+                and self._parallel_config is None
+                and self._attention_backend in (None, "native", "flash")
+                and query.dtype == key.dtype == value.dtype == encoder_query.dtype == encoder_key.dtype == encoder_value.dtype
+                and query.dtype in (torch.bfloat16, torch.float16)
+            ):
+                # The video prefix is valid. Pack only the text suffix so the
+                # video projections go straight into the concatenated Q/K/V.
+                text_indices = attention_mask[0].bool().nonzero(as_tuple=True)[0]
+                encoder_query = encoder_query.index_select(1, text_indices)
+                encoder_key = encoder_key.index_select(1, text_indices)
+                encoder_value = encoder_value.index_select(1, text_indices)
+
             query = torch.cat([query, encoder_query], dim=1)
             key = torch.cat([key, encoder_key], dim=1)
             value = torch.cat([value, encoder_value], dim=1)
 
-        batch_size, seq_len = query.shape[:2]
-        # Only encoder tokens can be padding; prepended latent tokens are valid.
-        valid_tokens = F.pad(attention_mask, (seq_len - attention_mask.shape[1], 0), value=True).bool()
-        key_mask = valid_tokens.view(batch_size, 1, 1, seq_len)
+        if text_indices is not None:
+            from flash_attn import flash_attn_func
 
-        hidden_states = dispatch_attention_fn(
-            query,
-            key,
-            value,
-            attn_mask=key_mask,
-            dropout_p=0.0,
-            is_causal=False,
-            backend=self._attention_backend,
-            parallel_config=self._parallel_config,
-        )
-        # Zero invalid queries before projection so padded tokens retain its bias.
-        hidden_states = hidden_states.masked_fill(~valid_tokens[:, :, None, None], 0)
+            hidden_states = flash_attn_func(query, key, value)
+        else:
+            batch_size, seq_len = query.shape[:2]
+            valid_tokens = F.pad(attention_mask, (seq_len - attention_mask.shape[1], 0), value=True).bool()
+            hidden_states = dispatch_attention_fn(
+                query,
+                key,
+                value,
+                attn_mask=valid_tokens.view(batch_size, 1, 1, seq_len),
+                dropout_p=0.0,
+                is_causal=False,
+                backend=self._attention_backend,
+                parallel_config=self._parallel_config,
+            )
+            hidden_states = hidden_states.masked_fill(~valid_tokens[:, :, None, None], 0)
         hidden_states = hidden_states.flatten(2, 3).to(query.dtype)
 
         if encoder_hidden_states is not None:
             encoder_tokens = encoder_hidden_states.shape[1]
-            hidden_states, encoder_hidden_states = hidden_states[:, :-encoder_tokens], hidden_states[:, -encoder_tokens:]
+            hidden_states, encoder_hidden_states = hidden_states[:, :image_tokens], hidden_states[:, image_tokens:]
+            if text_indices is not None:
+                # Restore dropped query slots as zero before the biased output projection.
+                restored = encoder_hidden_states.new_zeros((query.size(0), encoder_tokens, encoder_hidden_states.size(-1)))
+                encoder_hidden_states = restored.index_copy(1, text_indices, encoder_hidden_states)
 
             if getattr(attn, "to_out", None) is not None:
                 hidden_states = attn.to_out[0](hidden_states)
