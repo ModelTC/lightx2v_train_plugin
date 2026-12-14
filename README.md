@@ -125,11 +125,13 @@ TRAIN_PYTHON=/app/miniconda/bin/python NPROC_PER_NODE=8 \
 
 运行训练或生成前需使用具备主项目依赖及 GPU 访问的环境。
 
-## Z-Image 图像 SFT / LoRA
+## Z-Image 图像 SFT
 
 Z-Image 的模型、处理器和设备绑定分别在 `lightx2v_train_plugin/z_image/model.py`、`data_process.py` 和 `ops/fusion/`。在支持双后端融合的训练主仓中，MLU590 通过 `runtime.ops.fusion.mlu: [rms_norm]` 启用 RMSNorm，MetaX 通过 `runtime.ops.fusion.metax: [qk_rope]` 启用 Q/K RoPE。底层算子由训练主仓提供。此前使用 `z_image_fused_qk_rope: true` 的 MetaX 配置也可继续使用。
 
 通过 `plugins: [lightx2v_train_plugin.z_image]` 注册 `model.name: z_image` 和图像处理器，复用主项目的 flow matching trainer、梯度检查点、FSDP2、LoRA 导出及断点恢复。默认权重是 `/data/models/Z-Image`，使用包含 `ZImagePipeline` / `ZImageTransformer2DModel` 的 Diffusers。训练前离线计算 VAE latent 和文本条件，训练阶段只加载、更新生成用的 DiT，VAE 和 text encoder 不参与优化。
+
+全参配方使用 `training.method: z_image_sft` 和 `training.train_type: full`。每个 checkpoint 包含恢复用的模型、优化器与学习率调度器状态，并导出 Diffusers `transformer/`。在模型配置中设置 `model.transformer_path` 可单独加载该导出。A100 8 卡的启动和恢复入口见 [Z-Image 全参配方](https://github.com/ModelTC/lightx2v_scripts/tree/main/train/z-image/nv/short/full/sft)。
 
 实现遵循官方接口：Qwen3 chat template、倒数第二层文本特征和去 padding；latent 编码为 `(z - shift_factor) * scaling_factor`，解码为 `z / scaling_factor + shift_factor`；DiT 输入 `t = 1 - sigma`，将其输出取负后与通用目标 `noise - latent` 比较。图像按面积缩放并中心裁剪，宽高对齐 16，保留横竖方向。缓存使用 VAE 分布的 mode，在线训练使用 sample；噪声、latent 状态和 loss 使用 FP32，DiT 前向使用 BF16。
 
@@ -220,6 +222,8 @@ CONFIG="$PWD/configs/hunyuan_video15/t2v_full.yaml" \
 `HY15_MODEL_ROOT` 指向包含 `transformer/<version>`、`vae`、`text_encoder` 的原生模型根目录；`HY15_METADATA` 指定原始视频元数据；`HY15_OUTPUT_ROOT` 默认为仓库的 `outputs/hunyuan_video15`；`HY15_CACHE_DIR` 默认为 `${HY15_OUTPUT_ROOT}/cache`。缓存脚本默认单卡，可用 `NPROC_PER_NODE` 调整。缓存命令的额外参数传给主项目 `cache_data.py`，例如 `--overwrite`；训练配置可用 `CONFIG` 替换。
 
 缓存配方为 49 帧、480×832、从视频开头取帧、BF16 存储，关闭文本 dropout。训练直接读取 `cache_data.jsonl`，因此不加载 VAE/文本编码器。默认使用 BF16、梯度检查点、8 卡 FSDP2，不启用 sequence parallel；LoRA rank/alpha 为 32/32，目标层覆盖图像与文本分支注意力的 Q/K/V/输出投影。
+
+A100 全参短测使用另一份缓存配方，选择 `data.train.name: hunyuan_video15_full_video`，从完整视频均匀取 81 帧并缩放裁剪至 544×960。每条缓存同时记录采样的帧索引和原视频帧数。缓存、训练和恢复入口见 [HunyuanVideo-1.5 全参配方](https://github.com/ModelTC/lightx2v_scripts/tree/main/train/hunyuan-video-1.5/nv/short/full/sft)。
 
 时间采样采用 logitnormal，并通过 `scheduler.time_shift_settings.time_shift_mu=3.0` 实施固定 shift；训练目标为 `noise - latent`。这里的 AdamW 配置是训练入口基线：LoRA 学习率 `1e-4`，全参数学习率 `1e-5`，均 warmup 100 步、训练 1000 步、每 100 步保存；不等同于官方 Muon 训练配方。正式训练前应按数据量和显存调整分辨率、步数与优化参数。输出分别位于 `${HY15_OUTPUT_ROOT}/lora`、`${HY15_OUTPUT_ROOT}/full`，默认不自动续训。
 

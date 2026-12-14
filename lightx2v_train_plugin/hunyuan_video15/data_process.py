@@ -26,7 +26,7 @@ class HunyuanVideo15DataProcessor:
         self.image_width = int(processor.get("width", 512))
         for split in ("train", "val"):
             data = config.get("data", {}).get(split, {})
-            if data.get("name") == "video_dataset":
+            if data.get("name") in {"video_dataset", "hunyuan_video15_full_video"}:
                 validate_video_shape(data.get("num_frames", 81), data.get("height", 480), data.get("width", 832))
 
     def __call__(self, sample):

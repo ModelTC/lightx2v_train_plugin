@@ -87,18 +87,25 @@ class ZImageModel(BaseModel):
         super().reuse_frozen_components_from(source)
         self.vae_scale_factor = source.vae_scale_factor
 
+    def _transformer_source(self, model_path):
+        transformer_path = self.config["model"].get("transformer_path")
+        if transformer_path:
+            return os.path.expanduser(transformer_path), {}
+        return model_path, {"subfolder": "transformer"}
+
     def load_transformer(self, model_path):
+        transformer_path, load_options = self._transformer_source(model_path)
         fsdp_config = self.config.get("distributed", {}).get("fsdp2", {})
         if fsdp_config.get("sharded_load", False):
-            transformer_config = ZImageTransformer2DModel.load_config(model_path, subfolder="transformer")
+            transformer_config = ZImageTransformer2DModel.load_config(transformer_path, **load_options)
             with torch.device("meta"):
                 transformer = ZImageTransformer2DModel.from_config(transformer_config)
         else:
             device = get_backend().host_device if fsdp2_enabled(self.config) else self.device
             transformer = ZImageTransformer2DModel.from_pretrained(
-                model_path,
-                subfolder="transformer",
+                transformer_path,
                 torch_dtype=self.transformer_param_dtype,
+                **load_options,
             ).to(device)
 
         transformer = prepare_diffusers_attention(transformer, self.config)
@@ -112,7 +119,10 @@ class ZImageModel(BaseModel):
     def load_deferred_transformer_weights(self):
         if self.config.get("distributed", {}).get("fsdp2", {}).get("sharded_load", False):
             model_path = self.config["model"]["pretrained_model_name_or_path"]
-            self.load_sharded_transformer_weights(os.path.join(model_path, "transformer"))
+            transformer_path, load_options = self._transformer_source(model_path)
+            if subfolder := load_options.get("subfolder"):
+                transformer_path = os.path.join(transformer_path, subfolder)
+            self.load_sharded_transformer_weights(transformer_path)
 
     def denoiser_module(self):
         return self.transformer
