@@ -83,7 +83,7 @@ class HunyuanVideo15CompactAttnProcessor2_0(HunyuanVideo15AttnProcessor2_0):
             if (
                 self.pack_text_attention
                 and attn.training
-                and query.is_cuda
+                and query.device.type in {"cuda", "mlu"}
                 and query.shape[0] == 1
                 and attention_mask is not None
                 and attention_mask.shape == encoder_hidden_states.shape[:2]

@@ -81,11 +81,11 @@ class HunyuanVideo15T2VModel(BaseModel):
             if self.transformer.config.in_channels != 65 or self.transformer.config.out_channels != 32:
                 raise ValueError("HunyuanVideo 1.5 requires 65 transformer input channels and 32 output channels.")
             backend = get_backend()
-            ops = self.config.get("runtime", {}).get("ops", {}) if backend.name == "metax_cuda" else {}
+            ops = self.config.get("runtime", {}).get("ops", {})
             for block in self.transformer.transformer_blocks:
                 previous = block.attn.get_processor()
                 processor = HunyuanVideo15CompactAttnProcessor2_0(
-                    fuse_qk_rope=ops.get("fused_video_qk_rope", False),
+                    fuse_qk_rope=backend.name == "metax_cuda" and ops.get("fused_video_qk_rope", False),
                     pack_text_attention=ops.get("hunyuan_video15_pack_text_attention", False),
                 )
                 processor._attention_backend = previous._attention_backend
@@ -110,6 +110,11 @@ class HunyuanVideo15T2VModel(BaseModel):
 
     def denoiser_module(self):
         return self.transformer
+
+    def build_training_flops_estimator(self):
+        from .flops import build_estimator
+
+        return build_estimator(self.denoiser_module())
 
     def _transformer_blocks(self):
         return self.denoiser_module().transformer_blocks
